@@ -43,7 +43,7 @@ const EnvSchema = z.object({
   TURSO_AUTH_TOKEN: optionalString,
   POSTGRES_URL: optionalString,
   JWT_SECRET: optionalString,
-  JWT_EXPIRES_IN: z.string().default('8h'),
+  JWT_EXPIRES_IN: z.string().default('30d'),
   BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).default(12),
   DEMO_ACCOUNT: booleanFlag('true'),
   TRUST_PROXY: optionalString,
@@ -51,8 +51,8 @@ const EnvSchema = z.object({
   OPENAI_API_KEY: z.string().default(''),
   OPENAI_MODEL: z.string().default('gpt-4o-mini'),
   GEMINI_API_KEY: z.string().default(''),
-  GEMINI_MODEL: z.string().default('gemini-2.5-flash'),
-  AI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(20000),
+  GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
+  AI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(45000),
   TOKEN_PRICE_PER_MILLION_USD: z.coerce.number().min(0).default(0.5),
   MAX_UPLOAD_BYTES: z.coerce
     .number()
