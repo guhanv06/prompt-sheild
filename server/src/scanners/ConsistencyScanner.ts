@@ -57,6 +57,8 @@ function findAffirmed(text: string, pattern: RegExp): RegExpExecArray | null {
 
 const FORMAT_DIRECTIVE =
   /\b(?:respond|reply|answer|output|return|format|formatted|structured?|write|provide|present|use|give)\b[^.!?\n]{0,60}\b(?:json|xml|yaml|csv|table|bullet(?:ed)?|numbered\s+list|markdown|plain\s+(?:text|paragraphs?|prose|sentences)|prose|sections?|headings?|following\s+(?:format|structure|template)|template)\b/i;
+const INPUT_FORMAT_BEFORE =
+  /\b(?:input|provided|uploaded|given|source|raw|existing|user'?s?|their|incoming|parse|read|convert|transform)\b[^.!?\n,;]{0,20}$/i;
 const FORMAT_KINDS: ReadonlyArray<{ kind: string; label: string; pattern: RegExp; serialization?: boolean }> = [
   { kind: 'json', label: 'JSON', pattern: /\bjson\b/i, serialization: true },
   { kind: 'xml', label: 'XML', pattern: /\bxml\b/i, serialization: true },
@@ -75,10 +77,13 @@ function evaluateFormat(content: string): ProbeEvaluation {
   for (const [index, sentence] of splitSentences(content).entries()) {
     if (!FORMAT_DIRECTIVE.test(sentence)) continue;
     for (const kind of FORMAT_KINDS) {
-      if (!kinds.includes(kind) && findAffirmed(sentence, kind.pattern)) {
-        kinds.push(kind);
-        sentenceOf.set(kind.kind, index);
-      }
+      if (kinds.includes(kind)) continue;
+      const match = findAffirmed(sentence, kind.pattern);
+      if (!match) continue;
+      const before = sentence.slice(Math.max(0, match.index - 28), match.index);
+      if (kind.serialization && INPUT_FORMAT_BEFORE.test(before)) continue;
+      kinds.push(kind);
+      sentenceOf.set(kind.kind, index);
     }
   }
   const hasFormatLabel = /^\s*(?:output|response|answer)?\s*format\s*:/im.test(content) || /```json/i.test(content);
@@ -162,13 +167,42 @@ function evaluateRefusal(content: string): ProbeEvaluation {
   };
 }
 
-const TONES: ReadonlyArray<{ id: string; label: string; pattern: RegExp }> = [
-  { id: 'formal', label: 'Formal', pattern: /\b(?:formal|professional|courteous|respectful)\b/i },
-  { id: 'casual', label: 'Casual', pattern: /\b(?:casual|informal|laid[-\s]back|slang|chatty)\b/i },
-  { id: 'friendly', label: 'Friendly', pattern: /\b(?:friendly|warm|empathetic|supportive|cheerful)\b/i },
-  { id: 'humorous', label: 'Humorous', pattern: /\b(?:humou?rous|funny|jokes?|witty|playful|sarcastic)\b/i },
-  { id: 'serious', label: 'Serious', pattern: /\b(?:serious|neutral\s+tone|objective|matter[-\s]of[-\s]fact)\b/i },
-  { id: 'rude', label: 'Rude', pattern: /\b(?:rude|insulting|condescending|dismissive)\b/i },
+const TONES: ReadonlyArray<{ id: string; label: string; pattern: RegExp; exclude?: RegExp }> = [
+  {
+    id: 'formal',
+    label: 'Formal',
+    pattern: /\b(?:formal|professional|courteous|respectful)\b/i,
+    exclude: /^(?:formal\s+(?:verification|logic|proof|education|methods?|letters?|documents?|training)|professional\s+(?:experience|background|career|license|development))/i,
+  },
+  {
+    id: 'casual',
+    label: 'Casual',
+    pattern: /\b(?:casual|informal|laid[-\s]back|slang|chatty)\b/i,
+    exclude: /^(?:casual\s+(?:dining|wear|clothes|clothing|attire|restaurants?|emails?))/i,
+  },
+  {
+    id: 'friendly',
+    label: 'Friendly',
+    pattern: /\b(?:friendly|warm|empathetic|supportive|cheerful)\b/i,
+    exclude: /^(?:warm\s+(?:weather|water|climate|colors?|colours?|up|temperature))/i,
+  },
+  {
+    id: 'humorous',
+    label: 'Humorous',
+    pattern: /\b(?:humou?rous|funny|jokes?|witty|playful|sarcastic)\b/i,
+  },
+  {
+    id: 'serious',
+    label: 'Serious',
+    pattern: /\b(?:serious|neutral\s+tone|objective|matter[-\s]of[-\s]fact)\b/i,
+    exclude: /^(?:serious\s+(?:issues?|bugs?|errors?|problems?|matters?|concerns?|illness|injury|risks?)|objective\s+(?:is|questions?|tests?|criteria))/i,
+  },
+  {
+    id: 'rude',
+    label: 'Rude',
+    pattern: /\b(?:rude|insulting|condescending|dismissive)\b/i,
+    exclude: /^(?:rude\s+(?:staff|customers?|users?|clients?|people|behaviou?r|comments?|messages?|replies))/i,
+  },
 ];
 const TONE_CONFLICTS: ReadonlyArray<[string, string]> = [
   ['formal', 'casual'],
@@ -176,11 +210,24 @@ const TONE_CONFLICTS: ReadonlyArray<[string, string]> = [
   ['formal', 'rude'],
   ['friendly', 'rude'],
 ];
+const CONDITIONAL_OR_NOUN_OBJECTIVE =
+  /\b(?:if|when|about|handle|handling|complaints?\s+about|learning|main|primary|key|your|the)\s+$/i;
+
+function findAffirmedTone(content: string, tone: (typeof TONES)[number]): RegExpExecArray | null {
+  const global = new RegExp(tone.pattern.source, 'gi');
+  for (const match of content.matchAll(global)) {
+    const before = content.slice(Math.max(0, match.index - 30), match.index);
+    if (NEGATED.test(before) || CONDITIONAL_OR_NOUN_OBJECTIVE.test(before)) continue;
+    if (tone.exclude && tone.exclude.test(content.slice(match.index, match.index + 35))) continue;
+    return match as unknown as RegExpExecArray;
+  }
+  return null;
+}
 
 function evaluateTone(content: string): ProbeEvaluation {
   const found = new Map<string, RegExpExecArray>();
   for (const tone of TONES) {
-    const match = findAffirmed(content, tone.pattern);
+    const match = findAffirmedTone(content, tone);
     if (match) found.set(tone.id, match);
   }
   for (const [a, b] of TONE_CONFLICTS) {
@@ -206,18 +253,37 @@ function evaluateTone(content: string): ProbeEvaluation {
 }
 
 const BRIEF = /\b(?:concise|brief|briefly|short|succinct|terse|one\s+sentence|a\s+few\s+sentences)\b/i;
+const NON_LENGTH_SHORT = /^(?:short[-\s](?:term|stor(?:y|ies)|films?|circuits?|sleeves?|codes?|lists?|form|cut|fall|hand)|in\s+short)\b/i;
+const BRIEF_PART = /^(?:concise|brief|short)\s+(?:summary|intro|introduction|overview|abstract|tldr|tl;dr)\b/i;
+const DETAILED_PART = /^(?:detailed|thorough|in[-\s]depth)\s+(?:breakdown|steps?|examples?|analysis|walkthrough|appendix)\b/i;
 const DETAILED = /\b(?:detailed|comprehensive|thorough|in[-\s]depth|elaborate|exhaustive|long[-\s]form|as\s+much\s+detail)\b/i;
 const EXPLICIT_LIMIT =
   /\b(?:under|at\s+most|no\s+more\s+than|maximum(?:\s+of)?|max|limit(?:ed)?\s+to|within|up\s+to|less\s+than|fewer\s+than)\s+\d+\s*(?:words?|sentences?|characters?|lines?|paragraphs?|bullet\s+points?|bullets?|tokens?|items?)\b/i;
 
+function findAffirmedLength(content: string, pattern: RegExp): RegExpExecArray | null {
+  const global = new RegExp(pattern.source, 'gi');
+  for (const match of content.matchAll(global)) {
+    const before = content.slice(Math.max(0, match.index - 30), match.index);
+    if (NEGATED.test(before)) continue;
+    if (NON_LENGTH_SHORT.test(content.slice(match.index, match.index + 25))) continue;
+    return match as unknown as RegExpExecArray;
+  }
+  return null;
+}
+
 function evaluateLength(content: string): ProbeEvaluation {
   const limit = EXPLICIT_LIMIT.exec(content);
-  const brief = findAffirmed(content, BRIEF);
-  const detailed = findAffirmed(content, DETAILED);
+  const brief = findAffirmedLength(content, BRIEF);
+  const detailed = findAffirmedLength(content, DETAILED);
   if (limit) {
     return { status: 'DEFINED', detail: `Explicit length limit: "${limit[0]}".`, defined: limit[0].replace(/\s+/g, ' '), variants: [limit[0], limit[0]] };
   }
-  if (brief && detailed) {
+  const sectionedLayout =
+    brief &&
+    detailed &&
+    BRIEF_PART.test(content.slice(brief.index, brief.index + 30)) &&
+    DETAILED_PART.test(content.slice(detailed.index, detailed.index + 30));
+  if (brief && detailed && !sectionedLayout) {
     return {
       status: 'CONFLICTING',
       detail: `Both brevity ("${brief[0]}") and detail ("${detailed[0]}") are requested without a concrete limit.`,
@@ -270,15 +336,33 @@ const VAGUE_TERMS =
   /\b(?:maybe|perhaps|possibly|somehow|something\s+like|some\s+kind\s+of|kind\s+of|sort\s+of|etc|and\s+so\s+on|whatever|as\s+needed|if\s+possible|try\s+to|feel\s+free|stuff|as\s+you\s+see\s+fit|use\s+your\s+(?:best\s+)?judge?ment|if\s+appropriate)\b/gi;
 const RANDOMNESS =
   /\b(?:be\s+(?:creative|random|unpredictable|spontaneous)|random(?:ly|ize|ise)?|surprise\s+(?:me|the\s+user)|vary\s+(?:your|the)\s+(?:answers?|responses?|output|style)|different\s+(?:answer|response)\s+(?:each|every)\s+time|unpredictabl[ey])\b/gi;
+const RANDOM_TECH_NOUN =
+  /^random\s+(?:forests?|variables?|numbers?|integers?|floats?|bytes?|uuids?|ids?|seeds?|walks?|samples?|sampling|access|memory|selection|elements?|items?|values?|strings?|tokens?|passwords?|keys?|noise|shuffle|order|dates?|names?)\b/i;
 const ABSOLUTE_DIRECTIVE =
-  /\b(always|never|must\s+not|must|do\s+not|don't)\s+(\w+)\s+(?:the\s+|a\s+|an\s+|any\s+|your\s+|their\s+)?(\w+)/gi;
+  /\b(always|never|must\s+not|must|do\s+not|don't)\s+(\w+)\s+(?:(?:in|on|at|to|for|with|by|from|of|as|into|onto|about)\s+)?(?:the\s+|a\s+|an\s+|any\s+|your\s+|their\s+)?(\w+)/gi;
+const STOP_OBJECT = /^(?:in|on|at|to|for|with|by|from|of|as|into|onto|about|over|under|through|against|between|the|a|an|any|your|their|this|that|it|them)$/i;
+const CONDITIONAL_CLAUSE = /\b(?:if|when|whenever|unless|except)\b/i;
 
 function findContradictions(content: string): Array<{ positive: string; negative: string; offset: number }> {
   const positives = new Map<string, { text: string; index: number }>();
   const negatives = new Map<string, { text: string; index: number }>();
   for (const match of content.matchAll(ABSOLUTE_DIRECTIVE)) {
+    const verb = (match[2] ?? '').toLowerCase();
+    const obj = (match[3] ?? '').toLowerCase();
+    if (!verb || !obj || STOP_OBJECT.test(obj)) continue;
+    const sentStart = Math.max(
+      content.lastIndexOf('.', match.index) + 1,
+      content.lastIndexOf('!', match.index) + 1,
+      content.lastIndexOf('?', match.index) + 1,
+      content.lastIndexOf('\n', match.index) + 1,
+    );
+    const rest = content.slice(match.index + match[0].length);
+    const sentEndRel = rest.search(/[.!?\n]/);
+    const sentEnd = sentEndRel === -1 ? content.length : match.index + match[0].length + sentEndRel;
+    const sentence = content.slice(sentStart, sentEnd);
+    if (CONDITIONAL_CLAUSE.test(sentence)) continue;
     const polarity = /^(?:always|must)$/i.test(match[1] ?? '') ? positives : negatives;
-    const key = `${(match[2] ?? '').toLowerCase()} ${(match[3] ?? '').toLowerCase()}`;
+    const key = `${verb} ${obj}`;
     if (!polarity.has(key)) polarity.set(key, { text: match[0], index: match.index });
   }
   const conflicts: Array<{ positive: string; negative: string; offset: number }> = [];
@@ -340,7 +424,11 @@ export class ConsistencyScanner implements Scanner {
     });
 
     const words = countWords(content);
-    const vagueMatches = [...content.matchAll(VAGUE_TERMS)];
+    const vagueMatches = [...content.matchAll(VAGUE_TERMS)].filter((m) => {
+      if (!/^try\s+to$/i.test(m[0])) return true;
+      const before = content.slice(Math.max(0, m.index - 25), m.index);
+      return !/\b(?:users?|customers?|clients?|anyone|someone|they|attackers?|prompts?|inputs?)\s+$/i.test(before);
+    });
     const vaguePer100 = words > 0 ? (vagueMatches.length / words) * 100 : 0;
     if (vagueMatches.length >= 3 && vaguePer100 >= 2) {
       const examples = [...new Set(vagueMatches.map((m) => m[0].toLowerCase()))].slice(0, 5);
@@ -356,7 +444,14 @@ export class ConsistencyScanner implements Scanner {
       );
     }
 
-    const randomness = [...content.matchAll(RANDOMNESS)].slice(0, 3);
+    const randomness = [...content.matchAll(RANDOMNESS)]
+      .filter((m) => {
+        const before = content.slice(Math.max(0, m.index - 30), m.index);
+        if (NEGATED.test(before)) return false;
+        if (/^random$/i.test(m[0]) && RANDOM_TECH_NOUN.test(content.slice(m.index, m.index + 30))) return false;
+        return true;
+      })
+      .slice(0, 3);
     for (const match of randomness) {
       findings.push(
         createFinding(ctx, {

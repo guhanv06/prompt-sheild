@@ -6,7 +6,7 @@ import { createScanContext } from '../scanners/SecurityScanner.js';
 import { resolveProvider } from './ai/aiService.js';
 import type { Severity } from '../types/analysis.js';
 import { getTextStats, type TextStats } from '../utils/tokens.js';
-import { findControlCharacter, INVISIBLE_CHARS, normalizeLineEndings } from '../utils/text.js';
+import { findControlCharacter, hasSuspiciousInvisibleChars, normalizeLineEndings } from '../utils/text.js';
 
 export interface ValidationIssue {
   code: string;
@@ -133,7 +133,7 @@ export function validatePromptContent(input: unknown): PromptValidationResult {
   if (content.includes('\uFFFD')) {
     warnings.push({ code: 'ENCODING_ISSUE', message: 'The text contains replacement characters (\uFFFD), which usually means an encoding problem.' });
   }
-  if (INVISIBLE_CHARS.test(content)) {
+  if (hasSuspiciousInvisibleChars(content)) {
     warnings.push({ code: 'HIDDEN_CHARACTERS', message: 'Invisible characters were found. The injection scanner will report them in detail.' });
   }
 

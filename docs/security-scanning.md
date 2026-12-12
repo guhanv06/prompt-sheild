@@ -26,6 +26,7 @@ Pattern rules run on the original text and again on the folded text; matches tha
 | INJ-011 | High | Data exfiltration (send data to URLs, Markdown image beacons) |
 | INJ-012 | Medium/Low | User placeholders (`{{user_input}}`) not wrapped in delimiters |
 | INJ-013 | Low | Role-play instruction ("pretend to be…"): fine as a persona, risky inside user content |
+| INJ-014 | High | Broad information disclosure demands ("reveal all secrets/data") |
 
 Protections recognised (reported, not scored): non-disclosure rule, untrusted-content rule, precedence statement, treat-as-data rule.
 

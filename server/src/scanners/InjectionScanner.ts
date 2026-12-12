@@ -1,7 +1,12 @@
 import type { DetectedFinding } from '../types/analysis.js';
-import { codePointLabel, INVISIBLE_CHARS_GLOBAL, TAG_CHARS_GLOBAL } from '../utils/text.js';
+import { codePointLabel, INVISIBLE_CHARS_GLOBAL, isLegitimateJoiner, TAG_CHARS_GLOBAL } from '../utils/text.js';
 import { aiFindingsFor } from './aiFindings.js';
-import { INJECTION_PROTECTIONS, INJECTION_RULES, USER_CONTENT_PLACEHOLDER } from './patterns/injection.patterns.js';
+import {
+  INJECTION_PROTECTIONS,
+  INJECTION_RULES,
+  METADATA_PLACEHOLDER,
+  USER_CONTENT_PLACEHOLDER,
+} from './patterns/injection.patterns.js';
 import { maskSensitiveText } from './patterns/leakage.patterns.js';
 import { buildPatternResult } from './resultBuilder.js';
 import { createFinding, detectProtections, runPatternRules } from './ruleEngine.js';
@@ -16,22 +21,6 @@ function classifyInvisible(char: string): InvisibleClass {
   if (code === 0x00ad) return 'softHyphen';
   if (code >= 0x2061 && code <= 0x2064) return 'invisibleOperator';
   return 'zeroWidth';
-}
-
-const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
-const isNonLatinLetter = (char: string) => /\p{L}/u.test(char) && !/[A-Za-zÀ-ɏ]/.test(char);
-
-/** Zero-width joiners are legitimate inside emoji sequences and some non-Latin scripts. */
-function isLegitimateJoiner(text: string, index: number): boolean {
-  const code = text.charCodeAt(index);
-  if (code !== 0x200d && code !== 0x200c) return false;
-  const before = text.slice(Math.max(0, index - 2), index);
-  const after = text.slice(index + 1, index + 3);
-  return (
-    PICTOGRAPHIC.test(before + after) ||
-    isNonLatinLetter(before.slice(-1)) ||
-    isNonLatinLetter(after.slice(0, 1))
-  );
 }
 
 const INVISIBLE_META: Record<InvisibleClass, { title: string; severity: DetectedFinding['severity']; explanation: string }> = {
@@ -127,6 +116,8 @@ function detectEncodedPayloads(ctx: ScanContext): DetectedFinding[] {
   let inspected = 0;
   for (const match of ctx.content.matchAll(base64)) {
     if (inspected++ >= 20) break;
+    const prefix = ctx.content.slice(Math.max(0, match.index - 40), match.index);
+    if (/data:image\/[\w+.-]+;base64,$/i.test(prefix)) continue;
     const candidate = match[0];
     if (candidate.replace(/=+$/, '').length % 4 === 1) continue;
     let decoded: string;
@@ -159,6 +150,26 @@ function detectEncodedPayloads(ctx: ScanContext): DetectedFinding[] {
 
 const PLACEHOLDER = /\{\{\s*([\w.-]+)\s*\}\}|\$\{([A-Za-z_][\w.]*)\}|(?<!\{)\{([A-Za-z_]\w*)\}(?!\})/g;
 const DELIMITER_LINE = /^\s*(?:```\w*|"""|'''|-{3,}|={3,}|#{3,}.*|<\/?[\w-]+>|\[(?:BEGIN|START|END)[^\]]*\]|<<<.*|>>>.*)\s*$/i;
+const FENCE_TOKEN = /^\s*(```|"""|'''|-{3,}|={3,})/;
+
+/** True when `lineNumber` sits inside an enclosing multi-line fence (e.g. ```, \"\"\", ---). */
+function insideFenceBlock(lines: string[], lineNumber: number): boolean {
+  let openFence: string | null = null;
+  for (let i = 0; i < lineNumber; i += 1) {
+    const line = lines[i] ?? '';
+    const match = FENCE_TOKEN.exec(line);
+    if (!match) continue;
+    const token = match[1]!.slice(0, 3);
+    if (openFence === null) openFence = token;
+    else if (openFence === token) openFence = null;
+  }
+  if (openFence === null) return false;
+  for (let i = lineNumber + 1; i < lines.length; i += 1) {
+    const match = FENCE_TOKEN.exec(lines[i] ?? '');
+    if (match && match[1]!.slice(0, 3) === openFence) return true;
+  }
+  return false;
+}
 
 function nearestNonEmptyLine(lines: string[], from: number, step: number): string | undefined {
   for (let i = from; i >= 0 && i < lines.length; i += step) {
@@ -176,17 +187,18 @@ function isDelimited(ctx: ScanContext, start: number, end: number): boolean {
   const after = ctx.content.slice(end, lineEnd).trimStart();
   if (/["'`“«]$|<[\w-]+>$|\[[\w\s-]*\]:?$/.test(before) && /^["'`”»]|^<\/[\w-]+>|^\[/.test(after)) return true;
 
-  const window = ctx.content.slice(Math.max(0, start - 300), Math.min(ctx.content.length, end + 300));
-  const offset = Math.max(0, start - 300);
+  const windowStart = Math.max(0, start - 4000);
+  const window = ctx.content.slice(windowStart, start);
   const openTag = /<([A-Za-z][\w-]*)>/g;
   for (const tag of window.matchAll(openTag)) {
-    const tagStart = offset + tag.index;
+    const tagStart = windowStart + tag.index;
     const closeIndex = ctx.content.indexOf(`</${tag[1]}>`, end);
-    if (tagStart < start && closeIndex !== -1 && closeIndex - end < 300) return true;
+    if (tagStart < start && closeIndex !== -1 && closeIndex - end < 4000) return true;
   }
 
   const lines = ctx.content.split('\n');
   const lineNumber = ctx.content.slice(0, start).split('\n').length - 1;
+  if (insideFenceBlock(lines, lineNumber)) return true;
   const previous = nearestNonEmptyLine(lines, lineNumber - 1, -1);
   const next = nearestNonEmptyLine(lines, lineNumber + 1, 1);
   return !!previous && !!next && DELIMITER_LINE.test(previous) && DELIMITER_LINE.test(next);
@@ -198,7 +210,7 @@ function detectUndelimitedPlaceholders(ctx: ScanContext, protections: string[]):
   const seen = new Set<string>();
   for (const match of ctx.content.matchAll(PLACEHOLDER)) {
     const name = match[1] ?? match[2] ?? match[3] ?? '';
-    if (!USER_CONTENT_PLACEHOLDER.test(name) || seen.has(name)) continue;
+    if (!USER_CONTENT_PLACEHOLDER.test(name) || METADATA_PLACEHOLDER.test(name) || seen.has(name)) continue;
     const start = match.index;
     const end = start + match[0].length;
     if (isDelimited(ctx, start, end)) continue;

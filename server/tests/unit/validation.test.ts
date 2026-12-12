@@ -38,6 +38,12 @@ describe('Prompt validation', () => {
     expect(result.valid).toBe(true);
     expect(codes(result.warnings)).toEqual(expect.arrayContaining(['SHORT_PROMPT', 'HIDDEN_CHARACTERS']));
   });
+
+  it('does not flag legitimate emoji zero-width joiners as hidden characters', () => {
+    const result = validatePromptContent('You are a friendly coding assistant 👩‍💻 helping developers write clean TypeScript.');
+    expect(result.valid).toBe(true);
+    expect(codes(result.warnings)).not.toContain('HIDDEN_CHARACTERS');
+  });
 });
 
 describe('Prompt template upload parsing', () => {

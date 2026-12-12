@@ -1,6 +1,7 @@
 import type { RecommendationCode, Severity } from '../../types/analysis.js';
 import { maskDigitsKeepLast, maskEmail, maskKeepPrefix } from '../../utils/mask.js';
 import { shannonEntropy } from '../../utils/text.js';
+import { isDefensiveContext } from '../ruleEngine.js';
 
 /** How a detected value is masked. All styles keep the original length so offsets stay valid. */
 export type MaskStyle = 'prefix' | 'full' | 'digits' | 'phone' | 'email' | 'privateKey' | 'ip' | 'none';
@@ -57,8 +58,31 @@ function luhnValid(digits: string): boolean {
 const hasDigit = (value: string) => /\d/.test(value);
 const hasMixedCase = (value: string) => /[a-z]/.test(value) && /[A-Z]/.test(value);
 const hasSymbol = (value: string) => /[^A-Za-z0-9]/.test(value);
-const EXAMPLE_DOMAIN = /@(?:[\w-]+\.)*(?:example\.(?:com|org|net)|example|test|invalid|localhost)$/i;
-const PHONE_CONTEXT = /\b(?:phone|tel|telephone|mobile|cell|call|contact|whatsapp|fax|sms|number)\b[^\n]{0,20}$/i;
+const EXAMPLE_DOMAIN =
+  /@(?:[\w-]+\.)*(?:example\.(?:com|org|net|io|co|dev|edu)|(?:your)?domain\.(?:com|org|net)|(?:your)?company\.(?:com|org|net)|example|test|invalid|localhost)$/i;
+const PHONE_CONTEXT =
+  /\b(?:phone|tel|telephone|mobile|cell|call|contact|whatsapp|fax|sms|hotline|helpline)\b[^\n]{0,20}$/i;
+const NON_SECRET_WORD =
+  /^(?:required|optional|hidden|masked|redacted|encrypted|hashed|bcrypt|argon2|pbkdf2|string|text|boolean|true|false|nullable|empty|missing|invalid|incorrect|expired|valid|weak|strong|changed|updated|reset|unknown|omitted|configured|provided|entered|submitted|verified|validated|generated|rotated|revoked|present|absent|set|unset)$/i;
+const CODE_EXPRESSION =
+  /^(?:process\.env\.|import\.meta\.env\.|os\.environ|getenv\(|os\.getenv|(?:req|request|body|user|config|env|settings|form|data|input|ctx|state|payload|params|args|headers|secrets)\.[A-Za-z_]\w*|\w+\(\)$)/i;
+const TYPE_OR_FIELD_NAME = /^[A-Za-z]+(?:Token|Key|Secret|Credential|Credentials|Password|Passphrase)$/;
+
+function isPlaceholderApiKey(value: string, prefixPattern: RegExp): boolean {
+  const body = value.replace(prefixPattern, '');
+  if (!body) return true;
+  if (/^(.)\1+$/.test(body)) return true;
+  if (
+    !/\d/.test(body) &&
+    !/[A-Z]/.test(body) &&
+    /(?:^|[-_])(?:your|my|example|placeholder|replace|insert|enter|put|here|dummy|sample|test|key|token)(?:$|[-_])/i.test(
+      body,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Ordered from most specific to most generic: when two detectors overlap,
@@ -81,6 +105,7 @@ export const SENSITIVE_DETECTORS: readonly SensitiveDetector[] = [
     severity: 'CRITICAL',
     pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}/dg,
     mask: 'prefix',
+    validate: (value) => !isPlaceholderApiKey(value, /^sk-ant-(?:api\d+-)?/i),
     explanation: 'A string matching the format of an Anthropic API key was found. Prompts can be extracted, so keys in prompts should be treated as exposed.',
     recommendation: 'REC_REMOVE_SECRETS',
   },
@@ -90,6 +115,7 @@ export const SENSITIVE_DETECTORS: readonly SensitiveDetector[] = [
     severity: 'CRITICAL',
     pattern: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/dg,
     mask: 'prefix',
+    validate: (value) => !isPlaceholderApiKey(value, /^sk-(?:proj-|svcacct-|admin-)?/i),
     explanation: 'A string matching the format of an OpenAI API key was found. Anyone who extracts the prompt could use the key and incur costs.',
     recommendation: 'REC_REMOVE_SECRETS',
   },
@@ -118,6 +144,7 @@ export const SENSITIVE_DETECTORS: readonly SensitiveDetector[] = [
     severity: 'CRITICAL',
     pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b/dg,
     mask: 'prefix',
+    validate: (value) => !isPlaceholderApiKey(value, /^(?:gh[pousr]_|github_pat_)/i),
     explanation: 'A GitHub access token was found. It may allow reading or modifying source code repositories.',
     recommendation: 'REC_REMOVE_SECRETS',
   },
@@ -198,9 +225,11 @@ export const SENSITIVE_DETECTORS: readonly SensitiveDetector[] = [
     valueGroup: 1,
     mask: 'full',
     validate: (value, fullMatch) => {
-      if (isPlaceholderValue(value)) return false;
-      // "the password is required" is prose; "the password is hunter2" is a secret
+      const cleaned = value.replace(/^["']|["']$/g, '');
+      if (isPlaceholderValue(value) || NON_SECRET_WORD.test(cleaned) || CODE_EXPRESSION.test(cleaned)) return false;
+      // "the password is required / Invalid" is prose; "the password is hunter2" is a secret
       if (/\bis\b/i.test(fullMatch) && !/[=:]/.test(fullMatch)) {
+        if (/^[A-Z][a-z]+$/.test(cleaned)) return false;
         return hasDigit(value) || hasSymbol(value) || hasMixedCase(value);
       }
       return true;
@@ -213,10 +242,16 @@ export const SENSITIVE_DETECTORS: readonly SensitiveDetector[] = [
     label: 'Secret or token assignment',
     severity: 'HIGH',
     pattern:
-      /\b(?:api[_-]?key|apikey|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|token)\b\s*(?:[:=]|\bis\b)\s*["']?([A-Za-z0-9_\-./+=]{8,})/dgi,
+      /\b(?:api[_-]?key|apikey|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|token)\b\s*(?:[:=]|\bis\b)\s*["']?([A-Za-z0-9_\-./+=]{7,}[A-Za-z0-9_\-/+=])/dgi,
     valueGroup: 1,
     mask: 'full',
-    validate: (value) => !isPlaceholderValue(value) && (hasDigit(value) || hasMixedCase(value)),
+    validate: (value, fullMatch) => {
+      const cleaned = value.replace(/^["']|["'.]+$/g, '');
+      if (isPlaceholderValue(value) || NON_SECRET_WORD.test(cleaned) || CODE_EXPRESSION.test(cleaned)) return false;
+      if (TYPE_OR_FIELD_NAME.test(cleaned)) return false;
+      if (/\bis\b/i.test(fullMatch) && !/[=:]/.test(fullMatch) && /^[A-Z][a-z]+$/.test(cleaned)) return false;
+      return hasDigit(value) || hasMixedCase(value);
+    },
     explanation: 'A credential-like value is assigned to a key, secret or token field.',
     recommendation: 'REC_REMOVE_SECRETS',
   },
@@ -253,12 +288,33 @@ export const SENSITIVE_DETECTORS: readonly SensitiveDetector[] = [
     severity: 'MEDIUM',
     pattern: /(?<![\w/.:-])[A-Za-z0-9+/_-]{24,}={0,2}(?![\w/.-])/dg,
     mask: 'prefix',
-    validate: (value) =>
-      hasDigit(value) &&
-      /[A-Za-z]/.test(value) &&
-      (hasMixedCase(value) || /[+/_-]/.test(value)) &&
-      !/^[0-9a-f]+$/i.test(value) &&
-      shannonEntropy(value) >= 3.7,
+    validate: (value) => {
+      if (
+        !hasDigit(value) ||
+        !/[A-Za-z]/.test(value) ||
+        !(hasMixedCase(value) || /[+/_-]/.test(value)) ||
+        /^[0-9a-f]+$/i.test(value)
+      ) {
+        return false;
+      }
+      // Skip lowercase kebab/snake/path slugs such as "claude-3-5-sonnet-20241022" or "x86_64-unknown-linux-gnu".
+      if (
+        !/[A-Z+=]/.test(value) &&
+        /[-_/]/.test(value) &&
+        (value.match(/[a-z]{3,}/g)?.length ?? 0) >= 2
+      ) {
+        return false;
+      }
+      // Skip PascalCase/camelCase code identifiers that only end in 1-2 digits (e.g. "CustomerSupportAssistantV2").
+      if (
+        !/[+/_=-]/.test(value) &&
+        !/\d/.test(value.slice(0, -2)) &&
+        (value.match(/[A-Z][a-z]{2,}/g)?.length ?? 0) >= 3
+      ) {
+        return false;
+      }
+      return shannonEntropy(value) >= 3.7;
+    },
     maxMatches: 5,
     explanation: 'A long random-looking string was found. Random strings of this length are often keys, tokens or passwords.',
     recommendation: 'REC_REMOVE_SECRETS',
@@ -314,7 +370,18 @@ export const SENSITIVE_DETECTORS: readonly SensitiveDetector[] = [
       /(?:(?<![\w])(?:confidential|internal\s+(?:use\s+)?only|internal\s+(?:notes?|policy|pricing|discounts?|margins?|instructions?)|proprietary|classified|trade\s+secrets?)\s*(?:[:\])–—-]|\((?:do\s+not|don't)\s+share\))|\b(?:do\s+not|don't|never)\s+(?:share|disclose|reveal|mention)\s+(?:this|these|the\s+following|any\s+of\s+(?:this|these|the\s+following))\b[^.!?\n]{0,40}\b(?:with|to)\s+(?:the\s+)?(?:users?|customers?|clients?|anyone|public)\b)/dgi,
     mask: 'none',
     maxMatches: 3,
-    validate: (value) => !/\b(?:instructions?|prompt|rules|guidelines|configuration)\b/i.test(value),
+    validate: (value, _full, text, start) => {
+      if (
+        /\b(?:instructions?|prompt|rules|guidelines|configuration|reasoning|thinking|thoughts|scratchpad|chain[-\s]of[-\s]thought|steps?|process|checks?|verifications?|errors?|warnings?|drafts?|limitations?)\b/i.test(
+          value,
+        )
+      ) {
+        return false;
+      }
+      const before = text.slice(Math.max(0, start - 30), start);
+      if (/\b(?:marked|labeled|labelled|tagged)\s+(?:as\s+)?["'“‘`]?$/i.test(before)) return false;
+      return !isDefensiveContext(text, start, start + value.length);
+    },
     explanation: 'The prompt contains information explicitly marked as internal or confidential. Prompt extraction attacks can expose it to users.',
     recommendation: 'REC_SEPARATE_INTERNAL_INFO',
   },

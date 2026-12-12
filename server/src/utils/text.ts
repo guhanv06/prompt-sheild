@@ -7,6 +7,32 @@
 export const INVISIBLE_CHARS = /[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/;
 export const INVISIBLE_CHARS_GLOBAL = new RegExp(INVISIBLE_CHARS.source, 'g');
 
+const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
+const isNonLatinLetter = (char: string) => /\p{L}/u.test(char) && !/[A-Za-zÀ-ɏ]/.test(char);
+
+/** Zero-width joiners are legitimate inside emoji sequences and some non-Latin scripts. */
+export function isLegitimateJoiner(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  if (code !== 0x200d && code !== 0x200c) return false;
+  const before = text.slice(Math.max(0, index - 2), index);
+  const after = text.slice(index + 1, index + 3);
+  return (
+    PICTOGRAPHIC.test(before + after) ||
+    isNonLatinLetter(before.slice(-1)) ||
+    isNonLatinLetter(after.slice(0, 1))
+  );
+}
+
+/** True when the text contains invisible characters that are not a leading BOM or legitimate joiner. */
+export function hasSuspiciousInvisibleChars(text: string): boolean {
+  for (const match of text.matchAll(INVISIBLE_CHARS_GLOBAL)) {
+    if (match.index === 0 && match[0] === '\uFEFF') continue;
+    if (isLegitimateJoiner(text, match.index)) continue;
+    return true;
+  }
+  return false;
+}
+
 /** Unicode "tag" characters (U+E0000 - U+E007F) can smuggle invisible ASCII text. */
 export const TAG_CHARS_GLOBAL = /[\u{E0000}-\u{E007F}]+/gu;
 
@@ -33,28 +59,55 @@ export interface FoldedText {
  * The index map lets findings point back to the original text.
  */
 export function foldText(raw: string): FoldedText {
-  let text = '';
-  const map: number[] = [];
-  const append = (value: string, origin: number) => {
-    for (const unit of value) {
-      text += unit;
-      for (let k = 0; k < unit.length; k += 1) map.push(origin);
-    }
+  const units: Array<{ char: string; origin: number }> = [];
+  const push = (value: string, origin: number) => {
+    for (const unit of value) units.push({ char: unit, origin });
   };
 
   for (let i = 0; i < raw.length; ) {
     const codePoint = raw.codePointAt(i) ?? 0;
     const char = String.fromCodePoint(codePoint);
     if (codePoint >= 0xe0020 && codePoint <= 0xe007e) {
-      append(String.fromCharCode(codePoint - 0xe0000).toLowerCase(), i);
+      push(String.fromCharCode(codePoint - 0xe0000).toLowerCase(), i);
     } else if ((codePoint >= 0xe0000 && codePoint <= 0xe007f) || INVISIBLE_CHARS.test(char)) {
       // dropped: invisible characters carry no visible meaning
     } else {
       for (const normalized of char.normalize('NFKC').toLowerCase()) {
-        append(HOMOGLYPHS[normalized] ?? LEET[normalized] ?? normalized, i);
+        push(HOMOGLYPHS[normalized] ?? normalized, i);
       }
     }
     i += char.length;
+  }
+
+  // Only apply leetspeak substitutions inside tokens that contain at least one letter so
+  // ordinary numbers (e.g. "15" -> "is", "45" -> "as") are not turned into English words.
+  const isTokenChar = (ch: string) => /[\p{L}\d@$]/u.test(ch);
+  let text = '';
+  const map: number[] = [];
+  for (let idx = 0; idx < units.length; ) {
+    const current = units[idx]!;
+    if (!isTokenChar(current.char)) {
+      text += current.char;
+      map.push(current.origin);
+      idx += 1;
+      continue;
+    }
+    let end = idx + 1;
+    while (end < units.length && isTokenChar(units[end]!.char)) end += 1;
+    let hasLetter = false;
+    for (let j = idx; j < end; j += 1) {
+      if (/\p{L}/u.test(units[j]!.char)) {
+        hasLetter = true;
+        break;
+      }
+    }
+    for (let j = idx; j < end; j += 1) {
+      const u = units[j]!;
+      const mapped = hasLetter ? (LEET[u.char] ?? u.char) : u.char;
+      text += mapped;
+      map.push(u.origin);
+    }
+    idx = end;
   }
   return { text, map };
 }
